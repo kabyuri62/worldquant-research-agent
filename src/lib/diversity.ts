@@ -74,6 +74,7 @@ export class DiversityManager {
   private categoryCounts: Map<string, number> = new Map();
   private styleCounts: Map<string, number> = new Map();
   private maxCorrelation: number;
+  private maxFieldOverlap: number;
   private maxPerCategory: number;
   private maxPerStyle: number;
   // Correlation feedback rolling queue (last 10 rejections, show last 3)
@@ -82,6 +83,8 @@ export class DiversityManager {
     failureReason: string;
     similarity: number;
     timestamp: number;
+    fields: string[];
+    operators: string[];
   }> = [];
   private clusterCounter = 0;
   private alphaToCluster: Map<string, string> = new Map();
@@ -93,10 +96,12 @@ export class DiversityManager {
 
   constructor(config: {
     maxCorrelation?: number;
+    maxFieldOverlap?: number;
     maxPerCategory?: number;
     maxPerStyle?: number;
   } = {}) {
     this.maxCorrelation = config.maxCorrelation || 0.35;
+    this.maxFieldOverlap = config.maxFieldOverlap || 0.5;
     this.maxPerCategory = config.maxPerCategory || 50;
     this.maxPerStyle = config.maxPerStyle || 30;
   }
@@ -467,17 +472,35 @@ export class DiversityManager {
    * Now uses in-memory Jaccard similarity against submitted WQ alphas
    * instead of DuckDB (which required static proxy data never populated).
    */
-   async evaluateCandidateWithPCA(candidate: AlphaCandidate): Promise<{
-     accepted: boolean;
-     reasons: string[];
-     diversityScore: number;
-     pcaCoverage: number;
-     pcaRecommendation: string;
-     topMatches: Array<{ clusterId: string; similarity: number }>;
-   }> {
-     const baseResult = this.evaluateCandidate(candidate);
+    async evaluateCandidateWithPCA(candidate: AlphaCandidate): Promise<{
+      accepted: boolean;
+      reasons: string[];
+      diversityScore: number;
+      pcaCoverage: number;
+      pcaRecommendation: string;
+      topMatches: Array<{ clusterId: string; similarity: number }>;
+    }> {
+      const baseResult = this.evaluateCandidate(candidate);
 
-     if (baseResult.accepted) {
+      if (!baseResult.accepted) {
+        // Pipe Layer-1 rejections into correlation feedback so LLM learns what to avoid
+        this.recordCorrelationRejection(
+          candidate,
+          { pcaCoverage: 1, topMatches: [] },
+          {
+            fields: this.extractStructuralFingerprint(candidate.expression).fields,
+            operators: this.extractStructuralFingerprint(candidate.expression).operators,
+          }
+        );
+        return {
+          ...baseResult,
+          pcaCoverage: 0,
+          pcaRecommendation: 'PCA analysis not available',
+          topMatches: [],
+        };
+      }
+
+      if (baseResult.accepted) {
        const submittedResult = this.evaluateCandidateWithSubmittedAlphas(candidate);
        if (!submittedResult.accepted) {
          return {
@@ -675,6 +698,25 @@ export class DiversityManager {
       score -= 0.3;
     }
 
+    // Check field-overlap against all fingerprints using hard threshold
+    const candidateFields = this.extractStructuralFingerprint(candidate.expression).fields;
+    const candidateFieldSet = new Set(candidateFields.map(f => f.toLowerCase()));
+    for (const [, fp] of this.fingerprints) {
+      if (!fp || fp.fingerprint === candidate.fingerprint) continue;
+      const fpFields = fp.structuralFingerprint?.fields || this.extractStructuralFingerprint(fp.expression).fields;
+      const fpFieldSet = new Set(fpFields.map(f => f.toLowerCase()));
+      const intersection = [...candidateFieldSet].filter(f => fpFieldSet.has(f));
+      const union = new Set([...candidateFieldSet, ...fpFieldSet]);
+      const fieldJaccard = union.size > 0 ? intersection.length / union.size : 0;
+      if (fieldJaccard >= this.maxFieldOverlap) {
+        reasons.push(
+          `Fields {${intersection.join(', ')}} overlap ${(fieldJaccard * 100).toFixed(0)}% with existing alpha — hard limit is ${(this.maxFieldOverlap * 100).toFixed(0)}%`
+        );
+        score -= 0.3;
+        break;
+      }
+    }
+
     // Categorize candidate
     const category = this.classifyCategory(candidate.expression);
     const style = this.classifyStyle(candidate.expression);
@@ -782,16 +824,23 @@ export class DiversityManager {
     result: {
       pcaCoverage: number;
       topMatches: Array<{ clusterId: string; similarity: number }>;
+    },
+    extra?: {
+      fields?: string[];
+      operators?: string[];
     }
   ): void {
     const behavioralCategory = this.determineBehavioralCategory(candidate.expression);
     const failureReason = this.determineFailureReason(candidate);
+    const structuralFp = this.extractStructuralFingerprint(candidate.expression);
 
     this.correlationFeedbackQueue.push({
       behavioralCategory,
       failureReason,
       similarity: result.pcaCoverage,
       timestamp: Date.now(),
+      fields: extra?.fields || structuralFp.fields,
+      operators: extra?.operators || structuralFp.operators,
     });
 
     if (this.correlationFeedbackQueue.length > 10) {
@@ -932,10 +981,12 @@ export class DiversityManager {
     const lines = recent.map(r => {
       const categoryLabel = this.getBehavioralCategoryLabel(r.behavioralCategory);
       const reasonLabel = this.getFailureReasonLabel(r.failureReason);
-      return `${categoryLabel} pattern (${reasonLabel}) — ${(r.similarity * 100).toFixed(0)}% similarity`;
+      const fieldStr = r.fields.length > 0 ? ` fields [${[...new Set(r.fields)].slice(0, 4).join(', ')}]` : '';
+      const opStr = r.operators.length > 0 ? ` using ${[...new Set(r.operators)].slice(0, 3).join(', ')}` : '';
+      return `${categoryLabel}${opStr}${fieldStr} — ${(r.similarity * 100).toFixed(0)}% similar`;
     });
 
-    return `\n## Recent Correlation Rejections:\n${lines.join('\n')}\nTry different behavioral patterns.`;
+    return `\n## Recent Correlation Rejections:\n${lines.join('\n')}\nAvoid these field+operator combinations. Try different data domains or operator types.`;
   }
 
   private getBehavioralCategoryLabel(category: string): string {
@@ -969,6 +1020,17 @@ export class DiversityManager {
       this.blacklistedPatternSignatures.add(signature);
     }
     return signature;
+  }
+
+  /**
+   * Return blacklisted pattern signatures as readable text for LLM prompts.
+   * These are expression patterns that passed simulation but failed the hard
+   * post-simulation correlation gate — the LLM must avoid regenerating them.
+   */
+  getBlacklistedPatternSummary(): string {
+    if (this.blacklistedPatternSignatures.size === 0) return '';
+    const entries = [...this.blacklistedPatternSignatures].slice(-5);
+    return `\n## Blacklisted Expression Patterns (previously correlated):\n${entries.map(s => `- ${s}`).join('\n')}\nDo NOT regenerate these patterns.\n`;
   }
 
   hasSubmittedBaseline(): boolean {

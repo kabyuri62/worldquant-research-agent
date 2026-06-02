@@ -1530,6 +1530,13 @@ Each hypothesis should be 1-2 sentences of plain English.`;
         prompt += '\n';
       }
 
+      // Blacklisted patterns — expressions that passed sim but failed WQ correlation gate
+      const blacklistContext = this.diversityManager.getBlacklistedPatternSummary();
+      if (blacklistContext) {
+        prompt += blacklistContext;
+        prompt += '\n';
+      }
+
       prompt += `Strategy: ${outerResult.strategy} | Mutation rate: ${(outerResult.mutationRate * 100).toFixed(0)}%\n`;
       prompt += this.buildSourceGuidanceBlock(
        `hypothesis generation ${style} ${outerResult.strategy} ${styleConfig.datasets.join(' ')}`
@@ -1645,6 +1652,13 @@ Each hypothesis should be 1-2 sentences of plain English.`;
       const syntaxContext = this.getSyntaxErrorSummary();
       if (syntaxContext) {
         prompt += syntaxContext;
+        prompt += '\n';
+      }
+
+      // Blacklisted patterns — expressions that passed sim but failed WQ correlation gate
+      const blacklistContext = this.diversityManager.getBlacklistedPatternSummary();
+      if (blacklistContext) {
+        prompt += blacklistContext;
         prompt += '\n';
       }
 
@@ -1871,6 +1885,13 @@ Each expression should be a complete, valid FASTEXPR alpha formula.`;
       const syntaxContext = this.getSyntaxErrorSummary();
       if (syntaxContext) {
         prompt += syntaxContext;
+        prompt += '\n';
+      }
+
+      // Include blacklisted pattern summary from post-simulation correlation gate
+      const blacklistContext = this.diversityManager.getBlacklistedPatternSummary();
+      if (blacklistContext) {
+        prompt += blacklistContext;
         prompt += '\n';
       }
 
