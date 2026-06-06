@@ -3,7 +3,8 @@
 // Hybrid Persistence: PCA via DuckDB + Parquet data warehouse
 // ============================================================
 
-import { AlphaCandidate, DiversityMetrics, StylePremia, WQAlpha } from './types';
+import { AlphaCandidate, DiversityMetrics, StylePremia, WQAlpha,
+  AlphaArchetype, FactorExposure, FactorProfile, ReversalSignature, ReversalSource } from './types';
 import { getDataWarehouse } from './persistence/data-warehouse';
 
 interface AlphaFingerprint {
@@ -13,6 +14,7 @@ interface AlphaFingerprint {
   category: string;
   style: StylePremia;
   structuralFingerprint?: StructuralFingerprint;
+  factorProfile?: FactorProfile;
 }
 
 interface StructuralFingerprint {
@@ -86,6 +88,17 @@ export class DiversityManager {
     fields: string[];
     operators: string[];
   }> = [];
+
+  // Archetype feedback queue for LLM prompt injection
+  private archetypeFeedbackQueue: Array<{
+    archetype: string;
+    dominantFamily: string;
+    dominantStrength: number;
+    exposureSummary: string;
+    condition: string;
+    reversalInfo: string;
+    timestamp: number;
+  }> = [];
   private clusterCounter = 0;
   private alphaToCluster: Map<string, string> = new Map();
   // Track WQ baseline alpha IDs for refresh replacement
@@ -115,12 +128,14 @@ export class DiversityManager {
 
   addFingerprint(fingerprint: string, expression: string, category: string, style: StylePremia): void {
     const structuralFingerprint = this.extractStructuralFingerprint(expression);
+    const factorProfile = this.classifyIntoFactorProfile(expression);
     this.fingerprints.set(fingerprint, {
       fingerprint,
       expression,
       category,
       style,
       structuralFingerprint,
+      factorProfile,
     });
 
     // Update counts
@@ -558,6 +573,7 @@ export class DiversityManager {
         category: this.classifyCategory(alpha.code),
         style: this.classifyStyle(alpha.code),
         structuralFingerprint: this.extractStructuralFingerprint(alpha.code),
+        factorProfile: this.classifyIntoFactorProfile(alpha.code),
       });
       this.wqBaselineAlphaIds.add(alpha.id);
       this.submittedBaselineIds.add(alpha.id);
@@ -565,9 +581,9 @@ export class DiversityManager {
   }
 
 /**
-    * Evaluate a candidate against ALL submitted alphas using a HARD, FIXED correlation threshold.
-    * One-by-one check: if ANY single submitted alpha exceeds the hard limit, reject immediately.
-    * No adaptive slider, no diversity bonus — this is a hard correlation enforcement gate.
+    * Evaluate a candidate against ALL submitted alphas.
+    * Layer 1: Factor-profile gate (archetype + exposure overlap).
+    * Layer 2: Existing syntactic similarity checks (fallback).
     */
    evaluateCandidateWithSubmittedAlphas(candidate: AlphaCandidate): {
      accepted: boolean;
@@ -587,12 +603,67 @@ export class DiversityManager {
        };
      }
 
+     const candidateProfile = this.classifyIntoFactorProfile(candidate.expression);
      const candidateStructural = this.extractStructuralFingerprint(candidate.expression);
      const normalizedCandidate = this.normalizeExpressionForComparison(candidate.expression);
+
      for (const alphaId of this.submittedBaselineIds) {
        const fp = this.fingerprints.get(alphaId);
        if (!fp) continue;
        if (fp.fingerprint === candidate.fingerprint) continue;
+
+       const submittedProfile = fp.factorProfile;
+       const clusterId = this.getOrCreateClusterId(alphaId);
+
+       // ═════════════════════════════════════════════════════════
+       // FACTOR-PROFILE GATE (pre-syntactic)
+       // ═════════════════════════════════════════════════════════
+
+       if (submittedProfile) {
+         const cStr = candidateProfile.dominantStrength;
+         const sStr = submittedProfile.dominantStrength;
+
+         // CONDITION A: same archetype, strong dominant, ratio > 0.80
+         if (candidateProfile.archetype === submittedProfile.archetype
+             && cStr > 0.70
+             && Math.min(cStr, sStr) / Math.max(cStr, sStr) > 0.80) {
+           return this.buildFactorRejection(candidate, candidateProfile, fp, submittedProfile,
+             'CONDITION_A',
+             `Same archetype (${candidateProfile.archetype}), dominant ratio ${(Math.min(cStr, sStr) / Math.max(cStr, sStr) * 100).toFixed(0)}% > 80%, strength ${(cStr * 100).toFixed(0)}% > 70%`,
+             clusterId, cStr);
+         }
+
+         // CONDITION B: same reversal family + log-distance < 1.0 + domOverlap > 0.70
+         if (candidateProfile.dominantFamily === 'REVERSAL'
+             && submittedProfile.dominantFamily === 'REVERSAL'
+             && candidateProfile.reversalSignature
+             && submittedProfile.reversalSignature) {
+           const cLb = candidateProfile.reversalSignature.lookback;
+           const sLb = submittedProfile.reversalSignature.lookback;
+           const logDist = Math.abs(Math.log(cLb) - Math.log(sLb));
+           const domOverlap = Math.min(cStr, sStr) / Math.max(cStr, sStr);
+           if (logDist < 1.0 && domOverlap > 0.70) {
+             return this.buildFactorRejection(candidate, candidateProfile, fp, submittedProfile,
+               'CONDITION_B',
+               `Same reversal family, log-distance ${logDist.toFixed(2)} < 1.0, domOverlap ${(domOverlap * 100).toFixed(0)}% > 70%`,
+               clusterId, cStr);
+           }
+         }
+
+         // CONDITION C: child-level overlap > 0.65
+         const childOverlap = this.computeExposureOverlap(
+           candidateProfile.exposures, submittedProfile.exposures, 'child');
+         if (childOverlap > 0.65) {
+           return this.buildFactorRejection(candidate, candidateProfile, fp, submittedProfile,
+             'CONDITION_C',
+             `Child-level overlap ${(childOverlap * 100).toFixed(1)}% > 65%`,
+             clusterId, cStr);
+         }
+       }
+
+       // ═════════════════════════════════════════════════════════
+       // EXISTING SYNTACTIC CHECKS (unchanged fallback)
+       // ═════════════════════════════════════════════════════════
 
        const semantic = this.computeSemanticSimilarity(candidate.expression, fp.expression);
        const structural = fp.structuralFingerprint
@@ -615,9 +686,7 @@ export class DiversityManager {
          operatorOverlap * 0.15 +
          fieldOverlap * 0.15
        );
-       const clusterId = this.getOrCreateClusterId(alphaId);
 
-       // ONE-BY-ONE hard check: if ANY single submitted alpha exceeds the hard limit, reject immediately
        if (similarity >= hardThreshold || normalizedSimilarity >= hardThreshold) {
          similarities.push({ alphaId, clusterId, similarity });
          return {
@@ -1033,6 +1102,504 @@ export class DiversityManager {
     return `\n## Blacklisted Expression Patterns (previously correlated):\n${entries.map(s => `- ${s}`).join('\n')}\nDo NOT regenerate these patterns.\n`;
   }
 
+  // ═══════════════════════════════════════════════════════════════
+  // FACTOR-PROFILE CLASSIFIER
+  // ═══════════════════════════════════════════════════════════════
+
+  /**
+   * Recursively decompose an expression into independent signal components.
+   * Component boundaries: top-level +, -, * ;  if_else/trade_when signal branches.
+   * Normalization wrappers (rank, zscore, etc.) are stripped.
+   */
+  private extractSignalComponents(expr: string): string[] {
+    let clean = expr.trim();
+    if (!clean) return [];
+
+    // Strip outer normalization wrappers
+    const wrapperRegex = /^(rank|zscore|normalize|scale|winsorize|ts_rank|ts_zscore|ts_scale)\s*\(/i;
+    while (wrapperRegex.test(clean) && this.balancedParens(clean)) {
+      const openIdx = clean.indexOf('(');
+      clean = clean.slice(openIdx + 1, -1).trim();
+    }
+
+    // Handle if_else(cond, then, else) → extract then-branch
+    const ieMatch = clean.match(/^if_else\s*\(/i);
+    if (ieMatch) {
+      const args = this.splitTopLevelArgs(clean);
+      if (args.length >= 2) {
+        return this.extractSignalComponents(args[1]);
+      }
+      return [clean];
+    }
+
+    // Handle trade_when(cond, signal, fallback) → extract signal branch
+    const twMatch = clean.match(/^trade_when\s*\(/i);
+    if (twMatch) {
+      const args = this.splitTopLevelArgs(clean);
+      if (args.length >= 2) {
+        return this.extractSignalComponents(args[1]);
+      }
+      return [clean];
+    }
+
+    // Split at top-level +, -, *
+    const parts = this.splitAtTopLevel(clean, ['+', '-', '*']);
+    if (parts.length <= 1) return [clean];
+
+    const result: string[] = [];
+    for (const p of parts) {
+      const trimmed = p.trim();
+      if (trimmed) result.push(...this.extractSignalComponents(trimmed));
+    }
+    return result.length > 0 ? result : [clean];
+  }
+
+  /** Check if a function-like string has balanced parentheses */
+  private balancedParens(s: string): boolean {
+    let depth = 0;
+    for (const c of s) {
+      if (c === '(') depth++;
+      if (c === ')') depth--;
+      if (depth < 0) return false;
+    }
+    return depth === 0;
+  }
+
+  /** Split at top-level delimiters (parenthesis-aware) */
+  private splitAtTopLevel(s: string, delimiters: string[]): string[] {
+    const parts: string[] = [];
+    let depth = 0;
+    let current = '';
+    const isDelim = (c: string) => delimiters.includes(c);
+
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (c === '(') depth++;
+      else if (c === ')') depth--;
+      if (depth === 0 && isDelim(c)) {
+        const trimmed = current.trim();
+        if (trimmed && !isDelim(trimmed)) parts.push(trimmed);
+        current = '';
+      } else {
+        current += c;
+      }
+    }
+    const trimmed = current.trim();
+    if (trimmed) parts.push(trimmed);
+    return parts;
+  }
+
+  /** Split function arguments at top-level commas */
+  private splitTopLevelArgs(fnCall: string): string[] {
+    const openIdx = fnCall.indexOf('(');
+    if (openIdx === -1) return [];
+    const closeIdx = this.findMatchingClose(fnCall, openIdx);
+    if (closeIdx === -1) return [];
+    const inner = fnCall.slice(openIdx + 1, closeIdx);
+    const args: string[] = [];
+    let depth = 0;
+    let current = '';
+    for (const c of inner) {
+      if (c === '(') depth++;
+      else if (c === ')') depth--;
+      if (c === ',' && depth === 0) {
+        args.push(current.trim());
+        current = '';
+      } else {
+        current += c;
+      }
+    }
+    if (current.trim()) args.push(current.trim());
+    return args;
+  }
+
+  /** Find the closing parenthesis matching the opening at openIdx */
+  private findMatchingClose(s: string, openIdx: number): number {
+    let depth = 1;
+    for (let i = openIdx + 1; i < s.length; i++) {
+      if (s[i] === '(') depth++;
+      if (s[i] === ')') depth--;
+      if (depth === 0) return i;
+    }
+    return -1;
+  }
+
+  /**
+   * Classify a single signal component into factor evidence scores.
+   * Returns a map of factor → evidence weight, plus reversal timing if applicable.
+   */
+  private classifyComponent(expr: string): {
+    scores: Map<string, number>;
+    reversalLookback?: number;
+    reversalSource?: ReversalSource;
+  } {
+    const lower = expr.toLowerCase();
+    const scores = new Map<string, number>();
+    let reversalLookback: number | undefined;
+    let reversalSource: ReversalSource | undefined;
+    const hasCloseSrc: boolean[] = [];
+    const hasRetSrc: boolean[] = [];
+
+    const addEvidence = (factor: string, weight: number) =>
+      scores.set(factor, (scores.get(factor) || 0) + weight);
+
+    // ── REVERSAL patterns ──
+
+    // ts_delta on close/returns/ret
+    const tdMatch = lower.match(/ts_delta\s*\(\s*(close|returns|ret)\s*,\s*(\d+)/);
+    if (tdMatch) {
+      addEvidence('REVERSAL', 6);
+      const lb = parseInt(tdMatch[2]);
+      reversalLookback = reversalLookback !== undefined ? Math.min(reversalLookback, lb) : lb;
+      if (tdMatch[1] === 'close') hasCloseSrc.push(true);
+      else hasRetSrc.push(true);
+    }
+
+    // ts_rank on returns
+    const trMatch = lower.match(/ts_rank\s*\(\s*returns\s*,\s*(\d+)/);
+    if (trMatch) {
+      addEvidence('REVERSAL', 4);
+      const lb = parseInt(trMatch[1]);
+      reversalLookback = reversalLookback !== undefined ? Math.min(reversalLookback, lb) : lb;
+      hasRetSrc.push(true);
+    }
+
+    // ts_zscore on returns
+    const tzMatch = lower.match(/ts_zscore\s*\(\s*returns\s*,\s*(\d+)/);
+    if (tzMatch) {
+      addEvidence('REVERSAL', 4);
+      const lb = parseInt(tzMatch[1]);
+      reversalLookback = reversalLookback !== undefined ? Math.min(reversalLookback, lb) : lb;
+      hasRetSrc.push(true);
+    }
+
+    // close/ts_mean(close, N)  or  close < ts_mean(close, N)
+    const cmMatch = lower.match(/(?:close\s*[\/<]\s*)ts_mean\s*\(\s*close\s*,\s*(\d+)/);
+    if (cmMatch) {
+      addEvidence('REVERSAL', 4);
+      const lb = parseInt(cmMatch[1]);
+      reversalLookback = reversalLookback !== undefined ? Math.min(reversalLookback, lb) : lb;
+      hasCloseSrc.push(true);
+    }
+
+    // returns/(ts_stddev|ts_mean)(returns, N)
+    const rsMatch = lower.match(/returns\s*\/\s*ts_(?:std_dev|stddev|mean)\s*\(\s*returns\s*,\s*(\d+)/);
+    if (rsMatch) {
+      addEvidence('REVERSAL', 4);
+      const lb = parseInt(rsMatch[1]);
+      reversalLookback = reversalLookback !== undefined ? Math.min(reversalLookback, lb) : lb;
+      hasRetSrc.push(true);
+    }
+
+    // ── MOMENTUM ──
+    if (/ts_returns\s*\(/.test(lower)
+        || /ts_rank\s*\(\s*(?:close|high|low|open|vwap)\s*,/.test(lower)) {
+      addEvidence('MOMENTUM', 4);
+    }
+
+    // ── QUALITY ──
+    const qualityFields = ['cashflow_op', 'roe', 'roic', 'gross_margin', 'accruals', 'operating_income', 'ebitda'];
+    for (const f of qualityFields) {
+      if (new RegExp(`\\b${f}\\b`).test(lower)) addEvidence('QUALITY', 2);
+    }
+
+    // ── VALUE ──
+    const valueFields = ['book_to_price', 'pe_ratio', 'pb_ratio', 'earnings_yield', 'cashflow_yield', 'dividend_yield'];
+    for (const f of valueFields) {
+      if (new RegExp(`\\b${f}\\b`).test(lower)) addEvidence('VALUE', 2);
+    }
+
+    // ── VOLATILITY ──
+    if (/ts_(?:std_dev|stddev|kurtosis|skewness)\s*\(/.test(lower)) {
+      addEvidence('VOLATILITY', 3);
+    }
+
+    // ── LIQUIDITY ──
+    if (/\b(?:volume|adv20|turnover)\b/.test(lower)) {
+      addEvidence('LIQUIDITY', 2);
+    }
+
+    // ── SIZE ──
+    // Only detect cap/ln_cap/market_cap as standalone (not as ratio denominator)
+    const ratiosWithCap = /\b(?:cashflow_op|book_to_price|pe_ratio|pb_ratio|earnings)\s*\/\s*(?:ln_cap|market_cap|\bcap\b)/.test(lower);
+    if (!ratiosWithCap) {
+      if (/\b(?:ln_cap|market_cap)\b/.test(lower) || /\bcap\b/.test(lower)) {
+        addEvidence('SIZE', 2);
+      }
+    }
+
+    // Determine reversal source
+    if (reversalLookback !== undefined) {
+      if (hasCloseSrc.length > 0 && hasRetSrc.length > 0) {
+        reversalSource = 'mixed';
+      } else if (hasCloseSrc.length > 0) {
+        reversalSource = 'close';
+      } else if (hasRetSrc.length > 0) {
+        reversalSource = 'returns';
+      }
+    }
+
+    return { scores, reversalLookback, reversalSource };
+  }
+
+  /**
+   * Classify archetype from factor evidence totals.
+   * Dominant factor must have >= 50% of total evidence to be the archetype;
+   * otherwise returns MIXED.
+   */
+  private classifyArchetype(factorTotals: Map<string, number>, reversalLookback?: number): AlphaArchetype {
+    if (factorTotals.size === 0) return 'MIXED';
+
+    const total = [...factorTotals.values()].reduce((s, v) => s + v, 0);
+    if (total === 0) return 'MIXED';
+
+    const sorted = [...factorTotals.entries()].sort((a, b) => b[1] - a[1]);
+    const [topFactor, topScore] = sorted[0];
+
+    if (topScore / total >= 0.5) {
+      if (topFactor === 'REVERSAL') {
+        if (!reversalLookback || reversalLookback <= 30) return 'SHORT_TERM_REVERSAL';
+        if (reversalLookback <= 60) return 'MEDIUM_TERM_REVERSAL';
+        return 'LONG_TERM_REVERSAL';
+      }
+      const map: Record<string, AlphaArchetype> = {
+        MOMENTUM: 'MOMENTUM', VALUE: 'VALUE', QUALITY: 'QUALITY',
+        VOLATILITY: 'VOLATILITY', LIQUIDITY: 'LIQUIDITY', SIZE: 'SIZE',
+      };
+      return map[topFactor] || 'MIXED';
+    }
+
+    return 'MIXED';
+  }
+
+  /**
+   * Full factor profile classification: extract components → compute evidence →
+   * determine archetype → build exposure vector → return FactorProfile.
+   */
+  classifyIntoFactorProfile(expression: string): FactorProfile {
+    const components = this.extractSignalComponents(expression);
+    const factorTotals = new Map<string, number>();
+    const compResults: Array<{
+      scores: Map<string, number>;
+      reversalLookback?: number;
+      reversalSource?: ReversalSource;
+    }> = [];
+
+    for (const comp of components) {
+      const result = this.classifyComponent(comp);
+      compResults.push(result);
+      for (const [factor, score] of result.scores) {
+        factorTotals.set(factor, (factorTotals.get(factor) || 0) + score);
+      }
+    }
+
+    // Find the component with the strongest reversal evidence
+    let reversalLookback: number | undefined;
+    let reversalSource: ReversalSource | undefined;
+    let maxRevScore = 0;
+    for (const r of compResults) {
+      const revScore = r.scores.get('REVERSAL') || 0;
+      if (revScore > maxRevScore && r.reversalLookback !== undefined) {
+        maxRevScore = revScore;
+        reversalLookback = r.reversalLookback;
+        reversalSource = r.reversalSource;
+      }
+    }
+
+    const archetype = this.classifyArchetype(factorTotals, reversalLookback);
+    const totalEv = [...factorTotals.values()].reduce((s, v) => s + v, 0);
+
+    if (totalEv === 0) {
+      return {
+        archetype: 'MIXED', exposures: [],
+        dominantFamily: 'OTHER', dominantStrength: 0,
+      };
+    }
+
+    const exposures: FactorExposure[] = [];
+    for (const [factor, score] of factorTotals) {
+      const strength = score / totalEv;
+      let subFamily: string | undefined;
+      if (factor === 'REVERSAL' && reversalLookback !== undefined) {
+        subFamily = reversalLookback <= 30 ? 'SHORT_TERM'
+                  : reversalLookback <= 60 ? 'MEDIUM_TERM'
+                  : 'LONG_TERM';
+      }
+      exposures.push({ parentFamily: factor, subFamily, strength });
+    }
+
+    exposures.sort((a, b) => b.strength - a.strength);
+    const dominant = exposures[0];
+
+    return {
+      archetype,
+      exposures,
+      dominantFamily: dominant?.parentFamily || 'OTHER',
+      dominantStrength: dominant?.strength || 0,
+      reversalSignature: reversalLookback !== undefined
+        ? { lookback: reversalLookback, source: reversalSource || 'close' }
+        : undefined,
+    };
+  }
+
+  /**
+   * Compute exposure overlap between two factor profiles.
+   * At 'parent' level: aggregate sub-families into parent families.
+   * At 'child' level: use full granularity (parent.subFamily keys).
+   */
+  private computeExposureOverlap(
+    a: FactorExposure[],
+    b: FactorExposure[],
+    level: 'parent' | 'child'
+  ): number {
+    const toKey = (e: FactorExposure): string =>
+      level === 'child' && e.subFamily
+        ? `${e.parentFamily}.${e.subFamily}`
+        : e.parentFamily;
+
+    const mapA = new Map<string, number>();
+    const mapB = new Map<string, number>();
+
+    for (const e of a) mapA.set(toKey(e), (mapA.get(toKey(e)) || 0) + e.strength);
+    for (const e of b) mapB.set(toKey(e), (mapB.get(toKey(e)) || 0) + e.strength);
+
+    const allKeys = new Set([...mapA.keys(), ...mapB.keys()]);
+    let num = 0, den = 0;
+    for (const key of allKeys) {
+      const va = mapA.get(key) || 0;
+      const vb = mapB.get(key) || 0;
+      num += Math.min(va, vb);
+      den += Math.max(va, vb);
+    }
+    return den > 0 ? num / den : 0;
+  }
+
+  /**
+   * Build a rejection result from the factor-profile gate.
+   * Records the rejection in the archetype feedback queue for LLM prompts.
+   */
+  private buildFactorRejection(
+    candidate: AlphaCandidate,
+    cProfile: FactorProfile,
+    fp: AlphaFingerprint,
+    sProfile: FactorProfile,
+    condition: string,
+    reason: string,
+    clusterId: string,
+    similarity: number
+  ): {
+    accepted: false;
+    averageSimilarity: number;
+    topMatches: Array<{ clusterId: string; similarity: number }>;
+    rejectionReason: string;
+  } {
+    const cExposures = cProfile.exposures
+      .map(e => `${e.parentFamily}${e.subFamily ? '.' + e.subFamily : ''}=${(e.strength * 100).toFixed(0)}%`)
+      .join(', ');
+    const sExposures = sProfile.exposures
+      .map(e => `${e.parentFamily}${e.subFamily ? '.' + e.subFamily : ''}=${(e.strength * 100).toFixed(0)}%`)
+      .join(', ');
+
+    const rejectionReason =
+`[${condition}] ${reason}
+
+Candidate: ${cProfile.archetype} (dominant: ${cProfile.dominantFamily} @ ${(cProfile.dominantStrength * 100).toFixed(0)}%)
+  exposures: ${cExposures}
+
+Submitted (${clusterId}): ${sProfile.archetype} (dominant: ${sProfile.dominantFamily} @ ${(sProfile.dominantStrength * 100).toFixed(0)}%)
+  exposures: ${sExposures}
+
+Rejected pre-simulation: same economic factor cluster detected.`;
+
+    // Record in archetype feedback queue
+    this.archetypeFeedbackQueue.push({
+      archetype: cProfile.archetype,
+      dominantFamily: cProfile.dominantFamily,
+      dominantStrength: cProfile.dominantStrength,
+      exposureSummary: cExposures,
+      condition,
+      reversalInfo: cProfile.reversalSignature
+        ? `lb=${cProfile.reversalSignature.lookback}, src=${cProfile.reversalSignature.source}`
+        : '',
+      timestamp: Date.now(),
+    });
+    if (this.archetypeFeedbackQueue.length > 10) {
+      this.archetypeFeedbackQueue.shift();
+    }
+
+    // Also pipe to legacy queue for backward compat
+    this.recordCorrelationRejection(candidate, {
+      pcaCoverage: similarity,
+      topMatches: [{ clusterId, similarity }],
+    }, {
+      fields: cProfile.exposures.map(e => e.parentFamily),
+      operators: [condition, cProfile.archetype],
+    });
+
+    return {
+      accepted: false,
+      averageSimilarity: similarity,
+      topMatches: [{ clusterId, similarity }],
+      rejectionReason,
+    };
+  }
+
+  /**
+   * Return a compact summary of the most recent factor-profile rejections
+   * for injection into LLM prompts.
+   */
+  getArchetypeSummary(): string {
+    if (this.archetypeFeedbackQueue.length === 0
+        && this.correlationFeedbackQueue.length === 0) return '';
+
+    const lines: string[] = [];
+    const recent = this.archetypeFeedbackQueue.slice(-3);
+    for (const r of recent) {
+      const revInfo = r.reversalInfo ? ` [${r.reversalInfo}]` : '';
+      lines.push(
+        `- REJECTED: ${r.archetype}${revInfo} (strength ${(r.dominantStrength * 100).toFixed(0)}%)`
+        + ` — exposures: ${r.exposureSummary}`
+      );
+    }
+
+    // If no archetype rejections yet, fall back to legacy queue
+    if (lines.length === 0) {
+      const legacy = this.correlationFeedbackQueue.slice(-3);
+      for (const r of legacy) {
+        const fields = [...new Set(r.fields || [])].slice(0, 3).join(', ');
+        lines.push(`- REJECTED: pattern using fields [${fields || 'none'}] — similarity ${(r.similarity * 100).toFixed(0)}%`);
+      }
+    }
+
+    const archetypeCounts = this.computeArchetypeCounts();
+    const topArch = [...archetypeCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 4)
+      .map(([a, c]) => `${a} (${c})`)
+      .join(', ');
+
+    return [
+      '',
+      '## Recent Factor Rejections:',
+      ...lines,
+      '',
+      topArch ? `Current portfolio archetype distribution: ${topArch}` : '',
+      'Try a different factor family to increase portfolio diversity.',
+    ].filter(Boolean).join('\n') || '';
+  }
+
+  /** Count how many fingerprints belong to each archetype */
+  private computeArchetypeCounts(): Map<string, number> {
+    const counts = new Map<string, number>();
+    for (const fp of this.fingerprints.values()) {
+      if (fp.factorProfile) {
+        const arch = fp.factorProfile.archetype;
+        counts.set(arch, (counts.get(arch) || 0) + 1);
+      }
+    }
+    return counts;
+  }
+
   hasSubmittedBaseline(): boolean {
     return this.submittedBaselineIds.size > 0;
   }
@@ -1065,6 +1632,7 @@ export class DiversityManager {
     this.categoryCounts.clear();
     this.styleCounts.clear();
     this.correlationFeedbackQueue = [];
+    this.archetypeFeedbackQueue = [];
     this.wqBaselineAlphaIds.clear();
     this.blacklistedPatternSignatures.clear();
   }

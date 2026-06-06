@@ -214,6 +214,41 @@ export interface SyntaxErrorEntry {
   timestamp: string;
 }
 
+// --- Factor Profile Types ---
+
+export type AlphaArchetype =
+  | 'SHORT_TERM_REVERSAL'
+  | 'MEDIUM_TERM_REVERSAL'
+  | 'LONG_TERM_REVERSAL'
+  | 'MOMENTUM'
+  | 'VALUE'
+  | 'QUALITY'
+  | 'VOLATILITY'
+  | 'LIQUIDITY'
+  | 'SIZE'
+  | 'MIXED';
+
+export type ReversalSource = 'close' | 'returns' | 'mixed';
+
+export interface ReversalSignature {
+  lookback: number;
+  source: ReversalSource;
+}
+
+export interface FactorExposure {
+  parentFamily: string;
+  subFamily?: string;
+  strength: number;
+}
+
+export interface FactorProfile {
+  archetype: AlphaArchetype;
+  exposures: FactorExposure[];
+  dominantFamily: string;
+  dominantStrength: number;
+  reversalSignature?: ReversalSignature;
+}
+
 export interface ResearchState {
   id: string;
   status: 'idle' | 'running' | 'paused' | 'stopping' | 'error';

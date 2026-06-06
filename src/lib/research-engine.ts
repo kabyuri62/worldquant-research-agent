@@ -1515,25 +1515,17 @@ Each hypothesis should be 1-2 sentences of plain English.`;
        prompt += '\n\n';
      }
 
-      // Correlation feedback — show rejected operator/field patterns to avoid
-      const correlationContext = this.diversityManager.getCorrelationSummary();
-      if (correlationContext) {
-        prompt += correlationContext;
+      // Correlation feedback — show rejected factor profiles to avoid
+      const archetypeContext = this.diversityManager.getArchetypeSummary();
+      if (archetypeContext) {
+        prompt += archetypeContext;
         prompt += '\n';
-        prompt += 'Note: These patterns were correlated with existing portfolio. Explore different data domains or operator combinations.\n\n';
       }
 
       // Syntax error feedback — help the model learn from past mistakes
       const syntaxContext = this.getSyntaxErrorSummary();
       if (syntaxContext) {
         prompt += syntaxContext;
-        prompt += '\n';
-      }
-
-      // Blacklisted patterns — expressions that passed sim but failed WQ correlation gate
-      const blacklistContext = this.diversityManager.getBlacklistedPatternSummary();
-      if (blacklistContext) {
-        prompt += blacklistContext;
         prompt += '\n';
       }
 
@@ -1640,25 +1632,17 @@ Each hypothesis should be 1-2 sentences of plain English.`;
        prompt += '\n\n';
      }
 
-      // Correlation feedback — rolling summary
-      const correlationContext = this.diversityManager.getCorrelationSummary();
-      if (correlationContext) {
-        prompt += correlationContext;
+      // Correlation feedback — rolling summary of factor rejections
+      const archetypeContext = this.diversityManager.getArchetypeSummary();
+      if (archetypeContext) {
+        prompt += archetypeContext;
         prompt += '\n';
-        prompt += 'Note: These operator+field patterns were rejected due to portfolio correlation. Diversify by using different operators, fields, or neutralization methods.\n\n';
       }
 
       // Syntax error feedback — help the model learn from past expression failures
       const syntaxContext = this.getSyntaxErrorSummary();
       if (syntaxContext) {
         prompt += syntaxContext;
-        prompt += '\n';
-      }
-
-      // Blacklisted patterns — expressions that passed sim but failed WQ correlation gate
-      const blacklistContext = this.diversityManager.getBlacklistedPatternSummary();
-      if (blacklistContext) {
-        prompt += blacklistContext;
         prompt += '\n';
       }
 
@@ -1873,25 +1857,17 @@ Each expression should be a complete, valid FASTEXPR alpha formula.`;
        prompt += '\n\n';
      }
 
-      // Include correlation feedback (rolling summary of recent rejections)
-      const correlationContext = this.diversityManager.getCorrelationSummary();
-      if (correlationContext) {
-        prompt += correlationContext;
+      // Include correlation feedback (rolling summary of recent factor rejections)
+      const archetypeContext = this.diversityManager.getArchetypeSummary();
+      if (archetypeContext) {
+        prompt += archetypeContext;
         prompt += '\n';
-        prompt += 'Note: These patterns correlated with existing portfolio. Find alternative operators, data fields, or neutralization approaches.\n\n';
       }
 
       // Include syntax error feedback for the model to learn from
       const syntaxContext = this.getSyntaxErrorSummary();
       if (syntaxContext) {
         prompt += syntaxContext;
-        prompt += '\n';
-      }
-
-      // Include blacklisted pattern summary from post-simulation correlation gate
-      const blacklistContext = this.diversityManager.getBlacklistedPatternSummary();
-      if (blacklistContext) {
-        prompt += blacklistContext;
         prompt += '\n';
       }
 
